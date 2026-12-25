@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include <openssl/core_names.h>
 #include <openssl/crypto.h>
 #include <openssl/ec.h>
 #include <openssl/err.h>
@@ -86,16 +87,22 @@ static const char *pubkey_group(uint32_t kind) {
     }
 }
 
-/* Returns the kind of a key, or 0 for one that the package does not know. */
+/* Returns the kind of a key, or 0 for one that the package does not know. A
+ * curve has to be named: RFC 5480 forbids to write its numbers instead. */
 static uint32_t pubkey_kind(EVP_PKEY *key) {
     char name[64];
     size_t size = 0;
+    int spelled = 0;
     if (EVP_PKEY_is_a(key, "RSA")) {
         int bits = EVP_PKEY_get_bits(key);
         return bits >= 1024 && bits <= 16384 ? PUBKEY_RSA : 0;
     }
     if (EVP_PKEY_is_a(key, "ED25519"))
         return PUBKEY_ED25519;
+    if (EVP_PKEY_get_int_param(key, OSSL_PKEY_PARAM_EC_DECODED_FROM_EXPLICIT_PARAMS, &spelled) ==
+            1 &&
+        spelled != 0)
+        return 0;
     if (!EVP_PKEY_is_a(key, "EC") ||
         EVP_PKEY_get_group_name(key, name, sizeof(name), &size) != 1)
         return 0;

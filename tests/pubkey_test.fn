@@ -345,3 +345,17 @@ test "wrong keys are refused" {
         Err(reason): expect(reason != "")
     }
 }
+
+test "curves are named and not spelled out" {
+    const source = fs.ReadTextSync("testdata/explicit.pem", 65536) else {
+        panic("cannot read the keys")
+    }
+    match ParsePrivate(source) {
+        Ok(key): panic("took a private key with a spelled curve")
+        Err(reason): expect(reason != "")
+    }
+    match ParsePublic(source) {
+        Ok(key): panic("took a public key with a spelled curve")
+        Err(reason): expect(reason != "")
+    }
+}
