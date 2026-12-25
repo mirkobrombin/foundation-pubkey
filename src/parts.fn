@@ -1,0 +1,261 @@
+package pubkey
+
+import asn1
+import octets
+
+// The numbers of a public key of RSA, without zeros at the start.
+struct Numbers {
+    // Holds the modulus.
+    Modulus octets.Octets
+    // Holds the exponent, which is mostly 65537.
+    Exponent octets.Octets
+}
+
+// The place of a public key on its curve. Both parts are as long as the curve
+// asks for.
+struct Point {
+    // Holds the first coordinate.
+    X octets.Octets
+    // Holds the second coordinate. Ed25519 has none.
+    Y octets.Octets
+}
+
+// Returns how many bytes a number of a curve has.
+fn numberSize(kind Kind) usize {
+    match kind {
+        RSA: 0
+        P256: 32
+        P384: 48
+        P521: 66
+        K256: 32
+        Ed25519: 32
+    }
+}
+
+fn curveName(kind Kind) String {
+    match kind {
+        RSA: ""
+        P256: "1.2.840.10045.3.1.7"
+        P384: "1.3.132.0.34"
+        P521: "1.3.132.0.35"
+        K256: "1.3.132.0.10"
+        Ed25519: "1.3.101.112"
+    }
+}
+
+// Returns the bits of the key itself in a `SubjectPublicKeyInfo`.
+fn bitsOf(der octets.Octets) Option<octets.Octets> {
+    const tree = asn1.Parse(der) else {
+        return .None
+    }
+    const node = tree.Item(tree.Root(), 1) else {
+        return .None
+    }
+    const bits = tree.AsBits(node) else {
+        return .None
+    }
+    .Some(bits.Data.Copy())
+}
+
+methods PublicKey {
+    // Returns the numbers of a key of RSA, as a JSON Web Key holds them, or
+    // nothing for another kind.
+    fn Numbers(self) Option<Numbers> {
+        if self.Kind != .RSA return .None
+        const bits = bitsOf(self.der) else {
+            return .None
+        }
+        const tree = asn1.Parse(bits) else {
+            return .None
+        }
+        const first = tree.Item(tree.Root(), 0) else {
+            return .None
+        }
+        const second = tree.Item(tree.Root(), 1) else {
+            return .None
+        }
+        .Some(Numbers {
+            Modulus = trimmed(tree.Content(first))
+            Exponent = trimmed(tree.Content(second))
+        })
+    }
+
+    // Returns the place of a key on its curve, or nothing for RSA.
+    fn Point(self) Option<Point> {
+        const size = numberSize(self.Kind)
+        const bits = bitsOf(self.der) else {
+            return .None
+        }
+        if self.Kind == .Ed25519 {
+            return .Some(Point { X = bits.Copy() Y = octets.New() })
+        }
+        if size == 0 || bits.Len() != size * 2 + 1 return .None
+        .Some(Point {
+            X = bits.Part(1, size + 1)
+            Y = bits.Part(size + 1, size * 2 + 1)
+        })
+    }
+}
+
+methods PrivateKey {
+    // Returns the secret number of a key on a curve, or the seed of Ed25519, or
+    // nothing for RSA.
+    fn Secret(self) Option<octets.Octets> {
+        if self.public.Kind == .RSA return .None
+        const tree = asn1.Parse(self.der) else {
+            return .None
+        }
+        const node = tree.Item(tree.Root(), 2) else {
+            return .None
+        }
+        const inner = asn1.Parse(tree.Content(node)) else {
+            return .None
+        }
+        if self.public.Kind == .Ed25519 {
+            return .Some(inner.Content(inner.Root()))
+        }
+        const secret = inner.Item(inner.Root(), 1) else {
+            return .None
+        }
+        .Some(inner.Content(secret))
+    }
+}
+
+fn trimmed(number octets.Octets) octets.Octets {
+    var start usize = 0
+    while start + 1 < number.Len() && number.At(start) == 0 {
+        start += 1
+    }
+    number.Part(start, number.Len())
+}
+
+fn finished(&out asn1.Writer) Result<octets.Octets, String> {
+    out.Finish()
+}
+
+fn curveHead(&out asn1.Writer, kind Kind) void {
+    out.StartSequence()
+    if kind != .Ed25519 {
+        out.Object("1.2.840.10045.2.1")
+    }
+    out.Object(curveName(kind))
+    out.End()
+}
+
+// Makes a public key of RSA of its numbers.
+fn FromNumbers(numbers Numbers) Result<PublicKey, String> {
+    var out = asn1.NewWriter()
+    out.StartSequence()
+    out.Unsigned(numbers.Modulus)
+    out.Unsigned(numbers.Exponent)
+    out.End()
+    const der = finished(&out) else reason {
+        return .Err(reason)
+    }
+    ReadPublic(der)
+}
+
+// Makes a public key of its place on a curve. Refuses a place that is not on
+// it.
+fn FromPoint(kind Kind, point Point) Result<PublicKey, String> {
+    const size = numberSize(kind)
+    if size == 0 return .Err("RSA has no curve")
+    const isWhole = kind != .Ed25519
+    const second = size if isWhole else 0
+    if point.X.Len() != size || point.Y.Len() != second {
+        return .Err("the place has another size than the curve")
+    }
+    var bits = octets.New()
+    if kind != .Ed25519 {
+        bits.Push(4)
+    }
+    bits.Add(point.X)
+    bits.Add(point.Y)
+    var out = asn1.NewWriter()
+    out.StartSequence()
+    curveHead(&out, kind)
+    out.Bits(bits)
+    out.End()
+    const der = finished(&out) else reason {
+        return .Err(reason)
+    }
+    ReadPublic(der)
+}
+
+// Makes a private key of its secret number, or of the seed of Ed25519.
+fn FromSecret(
+    kind Kind,
+    secret octets.Octets
+) Result<PrivateKey, String> {
+    if numberSize(kind) == 0 || secret.Len() != numberSize(kind) {
+        return .Err("the secret has another size than the curve")
+    }
+    var out = asn1.NewWriter()
+    out.StartSequence()
+    out.Integer(0)
+    curveHead(&out, kind)
+    out.StartBytes()
+    if kind == .Ed25519 {
+        out.Bytes(secret)
+    } else {
+        out.StartSequence()
+        out.Integer(1)
+        out.Bytes(secret)
+        out.End()
+    }
+    out.End()
+    out.End()
+    const der = finished(&out) else reason {
+        return .Err(reason)
+    }
+    ReadPrivate(der)
+}
+
+// Changes a signature of a curve from DER to its two numbers side by side, as
+// JSON Web Signatures and many devices want it.
+fn ToFixed(
+    kind Kind,
+    signature octets.Octets
+) Option<octets.Octets> {
+    const tree = asn1.Parse(signature) else {
+        return .None
+    }
+    if tree.Len(tree.Root()) != 2 return .None
+    var out = octets.New()
+    var at usize = 0
+    while at < 2 {
+        const node = tree.Item(tree.Root(), at) else {
+            return .None
+        }
+        const value = tree.AsNumber(node) else {
+            return .None
+        }
+        // Numbers below zero are no signature.
+        if value.At(0) > 127 return .None
+        const number = trimmed(value)
+        const size = numberSize(kind)
+        if number.Len() > size return .None
+        out.Resize(out.Len() + size - number.Len(), 0)
+        out.Add(number)
+        at += 1
+    }
+    .Some(out)
+}
+
+// Changes a signature of a curve from its two numbers to DER.
+fn FromFixed(
+    kind Kind,
+    signature octets.Octets
+) Option<octets.Octets> {
+    const size = numberSize(kind)
+    if size == 0 || signature.Len() != size * 2 return .None
+    var out = asn1.NewWriter()
+    out.StartSequence()
+    out.Unsigned(signature.Part(0, size))
+    out.Unsigned(signature.Part(size, size * 2))
+    out.End()
+    const der = finished(&out) else {
+        return .None
+    }
+    .Some(der)
+}

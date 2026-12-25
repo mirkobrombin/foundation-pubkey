@@ -1,0 +1,347 @@
+package pubkey
+
+import octets
+import std.fs
+import std.parse
+import std.text
+import vec
+
+fn file(name String) octets.Octets {
+    const data = fs.ReadBytesSync("testdata/" + name, 1048576) else {
+        panic("cannot read " + name)
+    }
+    octets.FromBytes(data)
+}
+
+fn textIn(name String) String {
+    const out = file(name).Text() else {
+        panic(name + " is not a text")
+    }
+    out
+}
+
+fn wordsOf(line octets.Octets) vec.Vec<String> {
+    var out = vec.New<String>()
+    var start usize = 0
+    var at usize = 0
+    while at <= line.Len() {
+        if at == line.Len() || line.At(at) == 32 {
+            const word = line.Part(start, at).Text() else {
+                panic("not a text")
+            }
+            out.Push($word)
+            start = at + 1
+        }
+        at += 1
+    }
+    out
+}
+
+fn wordAt(words vec.Vec<String>, at usize) String {
+    const word = words.At(at, fn(word String) String {
+        text.Copy(word)
+    }) else {
+        panic("line is too short")
+    }
+    word
+}
+
+fn hexAt(words vec.Vec<String>, at usize) octets.Octets {
+    const word = wordAt(words, at)
+    if word == "-" return octets.New()
+    const out = octets.FromHex(word) else {
+        panic("not hexadecimal")
+    }
+    out
+}
+
+fn schemeOf(name String) Scheme {
+    if name == "RSA256" return .RSA256
+    if name == "PSS384" return .PSS384
+    if name == "PSS512" return .PSS512
+    if name == "ECDSA256" return .ECDSA256
+    if name == "ECDSA384" return .ECDSA384
+    if name == "ECDSA512" return .ECDSA512
+    if name == "EdDSA" return .EdDSA
+    .PSS256
+}
+
+fn hashOf(name String) Hash {
+    if name == "SHA1" return .SHA1
+    if name == "SHA256" return .SHA256
+    if name == "SHA384" return .SHA384
+    .SHA512
+}
+
+fn isRight(words vec.Vec<String>, key octets.Octets) bool {
+    const kind = wordAt(words, 1)
+    if wordAt(words, 0) == "sign" {
+        const public = ReadPublic(key) else reason {
+            panic(reason)
+        }
+        const signature = hexAt(words, 4)
+        return public.Verify(schemeOf(kind), hexAt(words, 3), signature)
+    }
+    const private = ReadPrivate(key) else reason {
+        panic(reason)
+    }
+    const plain = private.Decrypt(
+        hashOf(kind),
+        hexAt(words, 3),
+        hexAt(words, 4)
+    ) else {
+        return false
+    }
+    plain.Equal(hexAt(words, 5))
+}
+
+fn checkVectors(kind String, count i32) void {
+    const all = file("vectors.txt")
+    var keys = vec.New<octets.Octets>()
+    var start usize = 0
+    var seen = 0
+    while start < all.Len() {
+        const end = all.Find(10, start) else {
+            panic("line does not end")
+        }
+        const words = wordsOf(all.Part(start, end))
+        start = end + 1
+        if wordAt(words, 0) == "key" {
+            keys.Push(hexAt(words, 1))
+            continue
+        }
+        if wordAt(words, 0) != kind {
+            continue
+        }
+        const number = parse.Usize(wordAt(words, 2)) else {
+            panic("not a number")
+        }
+        const key = keys.At(number, fn(key octets.Octets) octets.Octets {
+            key.Copy()
+        }) else {
+            panic("no such key")
+        }
+        // Signatures without a salt are never taken.
+        const want = wordAt(words, 6) == "valid" && wordAt(words, 1) != "short"
+        if isRight(words, key) != want {
+            panic("wrong about " + wordAt(words, 1) + " " + wordAt(words, 4))
+        }
+        seen += 1
+    }
+    expect(seen == count)
+}
+
+test "signatures of Wycheproof" {
+    checkVectors("sign", 942)
+}
+
+test "encryption of Wycheproof" {
+    checkVectors("open", 136)
+}
+
+fn private(name String) PrivateKey {
+    const out = ParsePrivate(textIn(name + ".pem")) else reason {
+        panic(name + ": " + reason)
+    }
+    out
+}
+
+fn public(name String) PublicKey {
+    const out = ParsePublic(textIn(name + ".pub.pem")) else reason {
+        panic(name + ": " + reason)
+    }
+    out
+}
+
+test "keys of OpenSSL are read and written" {
+    const names = ["rsa", "p256", "p521", "ed25519"]
+    const sizes [4]u64 = [2048, 256, 521, 256]
+    for index, name in names {
+        const key = private(name)
+        const half = public(name)
+        expect(key.Public().Equal(half))
+        expect(half.PEM() == textIn(name + ".pub.pem"))
+        if index < 3 {
+            expect(half.Bits == sizes[index])
+        }
+        const again = ParsePrivate(key.PEM()) else reason {
+            panic(reason)
+        }
+        expect(again.Public().Equal(half) && again.DER().Equal(key.DER()))
+    }
+    expect(private("ed25519").PEM() == textIn("ed25519.pem"))
+    const message = file("message.txt")
+    expect(public("rsa").Verify(.RSA256, message, file("rsa.sig")))
+    expect(public("p256").Verify(.ECDSA256, message, file("p256.sig")))
+    expect(public("rsa").VerifyOld(message, file("old.sig")))
+    expect(!public("rsa").Verify(.RSA256, message, file("old.sig")))
+}
+
+test "every scheme signs with its kind of key only" {
+    const schemes = [
+        Scheme.RSA256, Scheme.RSA384, Scheme.RSA512, Scheme.PSS256,
+        Scheme.PSS384, Scheme.PSS512, Scheme.ECDSA256, Scheme.ECDSA384,
+        Scheme.ECDSA512, Scheme.EdDSA
+    ]
+    const message = octets.FromText("message")
+    const names = ["rsa", "p256", "p521", "ed25519"]
+    for name in names {
+        const key = private(name)
+        for scheme in schemes {
+            match key.Sign(scheme, message) {
+                Ok(signature): {
+                    expect(fits(scheme, key.Kind()))
+                    const half = key.Public()
+                    expect(half.Verify(scheme, message, signature))
+                    expect(!half.Verify(scheme, signature, signature))
+                    var changed = signature.Copy()
+                    changed.Set(9, changed.At(9) ^ 1)
+                    expect(!half.Verify(scheme, message, changed))
+                }
+                Err(reason): expect(!fits(scheme, key.Kind()))
+            }
+        }
+    }
+}
+
+test "new keys of every kind work" {
+    const kinds = [
+        Kind.P256, Kind.P384, Kind.P521, Kind.K256, Kind.Ed25519
+    ]
+    const message = octets.FromText("message")
+    for kind in kinds {
+        const key = NewKey(kind) else reason {
+            panic(reason)
+        }
+        expect(key.Kind() == kind)
+        const secret = key.Secret() else {
+            panic("no secret")
+        }
+        const again = FromSecret(kind, secret) else reason {
+            panic(reason)
+        }
+        expect(again.Public().Equal(key.Public()))
+        const place = key.Public().Point() else {
+            panic("no place")
+        }
+        const half = FromPoint(kind, place) else reason {
+            panic(reason)
+        }
+        expect(half.Equal(key.Public()) && half.Numbers().IsNone())
+        if kind == .Ed25519 {
+            continue
+        }
+        const signature = key.Sign(.ECDSA256, message) else reason {
+            panic(reason)
+        }
+        const fixed = ToFixed(kind, signature) else {
+            panic("cannot change the signature")
+        }
+        const der = FromFixed(kind, fixed) else {
+            panic("cannot change the signature back")
+        }
+        expect(fixed.Len() == numberSize(kind) * 2 && der.Equal(signature))
+        const other = NewKey(kind) else reason {
+            panic(reason)
+        }
+        const left = key.Agree(other.Public()) else reason {
+            panic(reason)
+        }
+        const right = other.Agree(key.Public()) else reason {
+            panic(reason)
+        }
+        expect(left.Equal(right) && left.Len() == numberSize(kind))
+    }
+}
+
+test "RSA in numbers and with passwords" {
+    const key = private("rsa")
+    const numbers = key.Public().Numbers() else {
+        panic("no numbers")
+    }
+    expect(numbers.Modulus.Len() == 256 && numbers.Exponent.Hex() == "010001")
+    const again = FromNumbers(numbers) else reason {
+        panic(reason)
+    }
+    expect(again.Equal(key.Public()) && again.Point().IsNone())
+    const data = octets.FromText("a key")
+    const label = octets.FromText("label")
+    const hidden = again.Encrypt(.SHA256, data, label) else reason {
+        panic(reason)
+    }
+    const plain = key.Decrypt(.SHA256, hidden, label) else reason {
+        panic(reason)
+    }
+    expect(plain.Equal(data))
+    match key.Decrypt(.SHA256, hidden, data) {
+        Ok(taken): panic("took another label")
+        Err(reason): expect(reason == "cannot decrypt")
+    }
+    const locked = key.LockedPEM("perché") else reason {
+        panic(reason)
+    }
+    const opened = ParseLocked(locked, "perché") else reason {
+        panic(reason)
+    }
+    expect(opened.Public().Equal(key.Public()))
+    match ParseLocked(locked, "perche") {
+        Ok(taken): panic("took a wrong password")
+        Err(reason): expect(reason != "")
+    }
+    const other = ParseLocked(textIn("locked.pem"), "parola") else reason {
+        panic(reason)
+    }
+    expect(other.Public().Equal(public("p256")))
+    match ParsePrivate(textIn("locked.pem")) {
+        Ok(taken): panic("took a locked key")
+        Err(reason): expect(reason == "the key needs a password")
+    }
+    const small = NewRSAKey(1024)
+    match small {
+        Ok(taken): panic("made a small key")
+        Err(reason): expect(reason != "")
+    }
+    const fresh = NewRSAKey(2048) else reason {
+        panic(reason)
+    }
+    expect(fresh.Public().Bits == 2048)
+}
+
+test "wrong keys are refused" {
+    var der = private("p256").DER()
+    var refused = 0
+    var at usize = 0
+    while at < der.Len() {
+        var changed = der.Copy()
+        changed.Set(at, changed.At(at) ^ 1)
+        match ReadPrivate(changed) {
+            Ok(key): {}
+            Err(reason): {
+                refused += 1
+            }
+        }
+        const short = der.Part(0, at)
+        match ReadPrivate(short) {
+            Ok(key): panic("took a short key")
+            Err(reason): expect(reason != "")
+        }
+        at += 1
+    }
+    expect(refused > 120)
+    var point = octets.New()
+    point.Resize(32, 1)
+    match FromPoint(.P256, Point { X = point.Copy() Y = point.Copy() }) {
+        Ok(key): panic("took a place off the curve")
+        Err(reason): expect(reason != "")
+    }
+    match FromPoint(.P384, Point { X = point.Copy() Y = point.Copy() }) {
+        Ok(key): panic("took a place of another curve")
+        Err(reason): expect(reason != "")
+    }
+    var zero = octets.New()
+    zero.Resize(32, 0)
+    match FromSecret(.P256, zero) {
+        Ok(key): panic("took the secret zero")
+        Err(reason): expect(reason != "")
+    }
+}

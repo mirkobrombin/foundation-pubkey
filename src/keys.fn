@@ -1,0 +1,388 @@
+package pubkey
+
+import octets
+import pem
+
+// The kinds of keys.
+enum Kind {
+    // RSA, with 1024 to 16384 bits.
+    RSA
+    // The curve P-256, called prime256v1 and secp256r1 too.
+    P256
+    // The curve P-384.
+    P384
+    // The curve P-521.
+    P521
+    // The curve secp256k1.
+    K256
+    // Ed25519.
+    Ed25519
+}
+
+// The ways to sign. Each fits one kind of key: the first six RSA, the next
+// three the curves.
+enum Scheme {
+    // RSA with the padding of PKCS #1 v1.5, and SHA-256.
+    RSA256
+    // The same with SHA-384.
+    RSA384
+    // The same with SHA-512.
+    RSA512
+    // RSA with PSS padding and SHA-256, with a salt as long as the hash.
+    PSS256
+    // The same with SHA-384.
+    PSS384
+    // The same with SHA-512.
+    PSS512
+    // ECDSA with SHA-256.
+    ECDSA256
+    // ECDSA with SHA-384.
+    ECDSA384
+    // ECDSA with SHA-512.
+    ECDSA512
+    // Ed25519, which has a hash of its own.
+    EdDSA
+}
+
+// The hashes of encryption with OAEP.
+enum Hash {
+    // SHA-1, which is still safe here and what many old programs want.
+    SHA1
+    // SHA-256.
+    SHA256
+    // SHA-384.
+    SHA384
+    // SHA-512.
+    SHA512
+}
+
+fn codeOf(scheme Scheme) u32 {
+    match scheme {
+        RSA256: 32
+        RSA384: 48
+        RSA512: 64
+        PSS256: 288
+        PSS384: 304
+        PSS512: 320
+        ECDSA256: 32
+        ECDSA384: 48
+        ECDSA512: 64
+        EdDSA: 0
+    }
+}
+
+fn hashSize(hash Hash) u32 {
+    match hash {
+        SHA1: 20
+        SHA256: 32
+        SHA384: 48
+        SHA512: 64
+    }
+}
+
+// Tells whether a scheme is one for a kind of key.
+fn fits(scheme Scheme, kind Kind) bool {
+    const code = codeOf(scheme)
+    match scheme {
+        ECDSA256: isCurve(kind)
+        ECDSA384: isCurve(kind)
+        ECDSA512: isCurve(kind)
+        EdDSA: kind == .Ed25519
+        _: kind == .RSA && code > 0
+    }
+}
+
+fn isCurve(kind Kind) bool {
+    kind != .RSA && kind != .Ed25519
+}
+
+fn kindNumber(kind Kind) u32 {
+    match kind {
+        RSA: 1
+        P256: 2
+        P384: 3
+        P521: 4
+        K256: 5
+        Ed25519: 6
+    }
+}
+
+fn kindOf(number u64) Option<Kind> {
+    if number == 1 return .Some(.RSA)
+    if number == 2 return .Some(.P256)
+    if number == 3 return .Some(.P384)
+    if number == 4 return .Some(.P521)
+    if number == 5 return .Some(.K256)
+    if number == 6 return .Some(.Ed25519)
+    .None
+}
+
+// The public half of a key, which anybody may have.
+struct PublicKey {
+    // Holds the kind.
+    Kind Kind
+    // Holds the size in bits.
+    Bits u64
+    der octets.Octets
+
+    // Returns the same key again.
+    fn Copy(self) PublicKey {
+        PublicKey { Kind = self.Kind Bits = self.Bits der = self.der.Copy() }
+    }
+
+    // Tells whether a signature of some bytes was made with the other half.
+    // Those of curves are in DER, as `FromFixed` makes them.
+    fn Verify(
+        self,
+        scheme Scheme,
+        data octets.Octets,
+        signature octets.Octets
+    ) bool {
+        if !fits(scheme, self.Kind) return false
+        self.verified(codeOf(scheme), data, signature)
+    }
+
+    // Checks a signature with SHA-1, which nobody should trust any more. It is
+    // here for old files only.
+    fn VerifyOld(
+        self,
+        data octets.Octets,
+        signature octets.Octets
+    ) bool {
+        self.verified(20, data, signature)
+    }
+
+    fn verified(
+        self,
+        code u32,
+        data octets.Octets,
+        signature octets.Octets
+    ) bool {
+        const inputs = inputs {
+            key = self.der.Copy()
+            data = data.Copy()
+            rest = signature.Copy()
+        }
+        match run(4, inputs, code, 1) {
+            Ok(nothing): true
+            Err(reason): false
+        }
+    }
+
+    // Encrypts a few bytes, such as a key for AES, with OAEP. Only RSA can. The
+    // label is often empty.
+    fn Encrypt(
+        self,
+        hash Hash,
+        data octets.Octets,
+        label octets.Octets
+    ) Result<octets.Octets, String> {
+        const inputs = inputs {
+            key = self.der.Copy()
+            data = data.Copy()
+            rest = label.Copy()
+        }
+        const out = run(5, inputs, hashSize(hash), 2048) else reason {
+            return .Err("cannot encrypt: " + reason)
+        }
+        .Ok(out)
+    }
+
+    // Returns the key as a `SubjectPublicKeyInfo` in DER.
+    fn DER(self) octets.Octets {
+        self.der.Copy()
+    }
+
+    // Writes the key as a `PUBLIC KEY` in PEM.
+    fn PEM(self) String {
+        pem.Encode("PUBLIC KEY", self.der)
+    }
+
+    // Tells whether both are the same key.
+    fn Equal(self, other PublicKey) bool {
+        self.der.Equal(other.der)
+    }
+}
+
+// A whole key. Keep it secret.
+struct PrivateKey {
+    public PublicKey
+    der octets.Octets
+
+    // Returns the kind of the key.
+    fn Kind(self) Kind {
+        self.public.Kind
+    }
+
+    // Returns the public half.
+    fn Public(self) PublicKey {
+        self.public.Copy()
+    }
+
+    // Returns the same key again.
+    fn Copy(self) PrivateKey {
+        PrivateKey { public = self.public.Copy() der = self.der.Copy() }
+    }
+
+    // Signs some bytes. The scheme must fit the kind of the key. Signatures of
+    // curves are in DER, and `ToFixed` changes them.
+    fn Sign(
+        self,
+        scheme Scheme,
+        data octets.Octets
+    ) Result<octets.Octets, String> {
+        if !fits(scheme, self.public.Kind) {
+            return .Err("the scheme does not fit the key")
+        }
+        run(3, both(self.der, data), codeOf(scheme), 2048)
+    }
+
+    // Decrypts what `Encrypt` made, with the same hash and label.
+    fn Decrypt(
+        self,
+        hash Hash,
+        data octets.Octets,
+        label octets.Octets
+    ) Result<octets.Octets, String> {
+        const inputs = inputs {
+            key = self.der.Copy()
+            data = data.Copy()
+            rest = label.Copy()
+        }
+        const out = run(6, inputs, hashSize(hash), 2048) else reason {
+            return .Err("cannot decrypt")
+        }
+        .Ok(out)
+    }
+
+    // Agrees on a secret with the holder of another key of the same curve, with
+    // ECDH. Derive keys from it, and do not use it as one.
+    fn Agree(self, other PublicKey) Result<octets.Octets, String> {
+        run(12, both(self.der, other.der), 0, 66)
+    }
+
+    // Returns the key as a `PrivateKeyInfo` in DER, which is PKCS #8.
+    fn DER(self) octets.Octets {
+        self.der.Copy()
+    }
+
+    // Writes the key as a `PRIVATE KEY` in PEM.
+    fn PEM(self) String {
+        pem.Encode("PRIVATE KEY", self.der)
+    }
+
+    // Writes the key as an `ENCRYPTED PRIVATE KEY` in PEM, which opens only
+    // with a password.
+    fn LockedPEM(self, password String) Result<String, String> {
+        const data = octets.FromText(password)
+        const out = run(9, both(self.der, data), 0, 24576) else reason {
+            return .Err(reason)
+        }
+        .Ok(pem.Encode("ENCRYPTED PRIVATE KEY", out))
+    }
+}
+
+// Makes a new key. One of RSA gets 3072 bits.
+fn NewKey(kind Kind) Result<PrivateKey, String> {
+    made(kindNumber(kind) + 3072 * 256)
+}
+
+// Makes a new key of RSA with another size, 2048 bits at least.
+fn NewRSAKey(bits u32) Result<PrivateKey, String> {
+    if bits < 2048 || bits > 16384 || bits % 8 != 0 {
+        return .Err("a key needs from 2048 to 16384 bits")
+    }
+    made(1 + bits * 256)
+}
+
+fn made(choice u32) Result<PrivateKey, String> {
+    const der = run(1, only(octets.New()), choice, 16384) else reason {
+        return .Err(reason)
+    }
+    whole(der)
+}
+
+// Finds the public half of a key in PKCS #8.
+fn whole(der octets.Octets) Result<PrivateKey, String> {
+    const half = run(2, only(der), 0, 4096) else reason {
+        return .Err(reason)
+    }
+    const public = described(half) else reason {
+        return .Err(reason)
+    }
+    .Ok(PrivateKey { public = public der = der.Copy() })
+}
+
+fn described(der octets.Octets) Result<PublicKey, String> {
+    const facts = run(11, only(der), 0, 3) else reason {
+        return .Err(reason)
+    }
+    const kind = kindOf(facts.At(0)) else {
+        return .Err(reasonOf(-1))
+    }
+    .Ok(PublicKey { Kind = kind Bits = facts.Big(1, 2) der = der.Copy() })
+}
+
+// Reads a private key in DER: PKCS #8, or the older forms of RSA and curves.
+// Refuses one whose parts do not belong together.
+fn ReadPrivate(der octets.Octets) Result<PrivateKey, String> {
+    const plain = run(7, only(der), 0, 16384) else reason {
+        return .Err(reason)
+    }
+    whole(plain)
+}
+
+// Reads a public key in DER: a `SubjectPublicKeyInfo`, or the older form of
+// RSA.
+fn ReadPublic(der octets.Octets) Result<PublicKey, String> {
+    const plain = run(8, only(der), 0, 4096) else reason {
+        return .Err(reason)
+    }
+    described(plain)
+}
+
+// Reads the first private key of a text in PEM.
+fn ParsePrivate(source String) Result<PrivateKey, String> {
+    const labels = ["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"]
+    for label in labels {
+        match pem.Find(source, label) {
+            Ok(der): {
+                return ReadPrivate(der)
+            }
+            Err(reason): {}
+        }
+    }
+    match pem.Find(source, "ENCRYPTED PRIVATE KEY") {
+        Ok(der): .Err("the key needs a password")
+        Err(reason): .Err("there is no private key")
+    }
+}
+
+// Reads a private key in PEM that needs a password.
+fn ParseLocked(
+    source String,
+    password String
+) Result<PrivateKey, String> {
+    const der = pem.Find(source, "ENCRYPTED PRIVATE KEY") else reason {
+        return .Err(reason)
+    }
+    const data = octets.FromText(password)
+    const plain = run(10, both(der, data), 0, 16384) else reason {
+        return .Err("the password or the key is wrong")
+    }
+    whole(plain)
+}
+
+// Reads the first public key of a text in PEM.
+fn ParsePublic(source String) Result<PublicKey, String> {
+    const labels = ["PUBLIC KEY", "RSA PUBLIC KEY"]
+    for label in labels {
+        match pem.Find(source, label) {
+            Ok(der): {
+                return ReadPublic(der)
+            }
+            Err(reason): {}
+        }
+    }
+    .Err("there is no public key")
+}

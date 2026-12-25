@@ -1,0 +1,93 @@
+package pubkey
+
+import octets
+import std.bytes
+
+extern c fn bufferNative(size u64) *u8 as pubkey_buffer
+extern c fn releaseNative(buffer *u8, size u64) void as pubkey_release
+extern c fn runNative(
+    operation u32,
+    input *const u8,
+    size u64,
+    first u64,
+    second u64,
+    choice u32,
+    out *u8,
+    room u64
+) i64 as pubkey_run
+
+// The inputs of one native operation, with what is left of the others empty.
+struct inputs {
+    key octets.Octets
+    data octets.Octets
+    rest octets.Octets
+}
+
+fn only(key octets.Octets) inputs {
+    inputs { key = key.Copy() data = octets.New() rest = octets.New() }
+}
+
+fn both(key octets.Octets, data octets.Octets) inputs {
+    inputs { key = key.Copy() data = data.Copy() rest = octets.New() }
+}
+
+fn reasonOf(code i64) String {
+    if code == -1 return "the key is of a kind that is not known here"
+    if code == -2 return "the check failed"
+    "the library failed"
+}
+
+// Runs a native operation. Both buffers are wiped before they are freed.
+fn run(
+    operation u32,
+    inputs inputs,
+    choice u32,
+    room u64
+) Result<octets.Octets, String> {
+    var all = inputs.key.Copy()
+    all.Add(inputs.data)
+    all.Add(inputs.rest)
+    const input = all.Bytes()
+    const size = u64.From(all.Len())
+    const first = u64.From(inputs.key.Len())
+    const second = u64.From(inputs.data.Len())
+    var made = octets.New()
+    var wrong = ""
+    // SAFETY: both buffers hold the sizes given until they are released.
+    unsafe {
+        const source = bufferNative(size)
+        const target = bufferNative(room)
+        var code i64 = -3
+        match input.CopyToRaw(source, size) {
+            Ok: {
+                code = runNative(
+                    operation,
+                    source,
+                    size,
+                    first,
+                    second,
+                    choice,
+                    target,
+                    room
+                )
+            }
+            Err(error): {}
+        }
+        if code < 0 {
+            wrong = reasonOf(code)
+        } else {
+            match bytes.CopyFromRaw(target, octets.Unsigned(code)) {
+                Ok(copy): {
+                    made = octets.FromBytes(copy)
+                }
+                Err(error): {
+                    wrong = reasonOf(-3)
+                }
+            }
+        }
+        releaseNative(source, size)
+        releaseNative(target, room)
+    }
+    if wrong != "" return .Err(wrong)
+    .Ok(made)
+}

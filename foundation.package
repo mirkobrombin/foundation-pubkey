@@ -1,0 +1,14 @@
+format foundation.package/v1
+name pubkey
+version 0.1.0
+language 2
+fcs strict
+source src
+test_source tests
+native_source native/pubkey.c target linux
+native_link crypto target linux
+foreign c pubkey-native 0.1.0 path native abi c/v1
+dependency asn1 ^0.1.0 registry foundation
+dependency octets ^0.1.2 registry foundation
+dependency pem ^0.1.0 registry foundation
+dependency vec ^0.1.1 registry foundation
